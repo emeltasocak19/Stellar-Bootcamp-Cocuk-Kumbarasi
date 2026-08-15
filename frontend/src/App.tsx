@@ -1,692 +1,700 @@
-import { useState, useEffect } from 'react'
-import { Contract, Networks, SorobanRpc, Address } from '@stellar/stellar-sdk'
-import * as FreighterApi from '@stellar/freighter-api'
-import './App.css'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Activity,
+  AlertTriangle,
+  BadgeCheck,
+  Clock,
+  ExternalLink,
+  Lock,
+  Pause,
+  PiggyBank,
+  Play,
+  RefreshCw,
+  Send,
+  Settings,
+  ShieldCheck,
+  Unlock,
+  Wallet,
+} from 'lucide-react'
 
-// TypeScript için window tipi
-declare global {
-  interface Window {
-    freighterApi?: any
-  }
+import './App.css'
+import { MINUTE_MS, STELLAR_CONFIG } from './config'
+import { getStoredWallet, requestWalletAccess } from './freighter'
+import {
+  emptyContractInfo,
+  invokeContract,
+  loadContractInfo,
+  loadRecentEvents,
+  scAddress,
+  scBool,
+  scI128,
+  scU64,
+  txExplorerUrl,
+  type ContractInfo,
+  type StreamEvent,
+  type TransactionSummary,
+} from './stellar'
+import {
+  dateInputToTimestamp,
+  formatDateTime,
+  formatRemainingSeconds,
+  futureDateInput,
+  isPositiveAmount,
+  isValidStellarAddress,
+  shortenAddress,
+  unknownErrorMessage,
+} from './format'
+
+type BusyAction =
+  | 'wallet'
+  | 'refresh'
+  | 'initialize'
+  | 'deposit'
+  | 'extend'
+  | 'withdraw'
+  | 'plan'
+  | 'guardian'
+  | 'pause'
+  | null
+
+type Notice = {
+  tone: 'success' | 'error' | 'info'
+  text: string
 }
 
-// Kontrat adresi (testnet'te deploy edilen kontrat)
-const CONTRACT_ID = 'CAPDHEROSC7NWRUAQIFB3TYJQIXBMZQAMXPC5YESWCXSF7RYJUIB7U2X'
-const NETWORK = Networks.TESTNET
-const RPC_URL = 'https://soroban-testnet.stellar.org'
+const defaultInitDate = futureDateInput(1)
 
 function App() {
-  const [connected, setConnected] = useState(false)
-  const [publicKey, setPublicKey] = useState<string>('')
-  const [contract, setContract] = useState<Contract | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string>('')
-  const [isInitialized, setIsInitialized] = useState(false)
-  
-  // Kontrat bilgileri
-  const [token, setToken] = useState<string>('')
-  const [beneficiary, setBeneficiary] = useState<string>('')
-  const [parent, setParent] = useState<string>('')
-  const [unlockTimestamp, setUnlockTimestamp] = useState<number>(0)
-  const [balance, setBalance] = useState<string>('0')
-  
-  // Form state
-  const [depositAmount, setDepositAmount] = useState<string>('')
-  const [newUnlockTimestamp, setNewUnlockTimestamp] = useState<string>('')
-  
-  // Initialize form state
-  const [initToken, setInitToken] = useState<string>('')
-  const [initBeneficiary, setInitBeneficiary] = useState<string>('')
-  const [initParent, setInitParent] = useState<string>('')
-  const [initUnlockTimestamp, setInitUnlockTimestamp] = useState<string>('')
+  const [walletAddress, setWalletAddress] = useState('')
+  const [busyAction, setBusyAction] = useState<BusyAction>('wallet')
+  const [notice, setNotice] = useState<Notice | null>(null)
+  const [contractInfo, setContractInfo] = useState<ContractInfo>(emptyContractInfo)
+  const [events, setEvents] = useState<StreamEvent[]>([])
+  const [lastTx, setLastTx] = useState<TransactionSummary | null>(null)
+
+  const [initToken, setInitToken] = useState('')
+  const [initBeneficiary, setInitBeneficiary] = useState('')
+  const [initParent, setInitParent] = useState('')
+  const [initGuardian, setInitGuardian] = useState('')
+  const [initUnlockDate, setInitUnlockDate] = useState(defaultInitDate)
+  const [initGoalAmount, setInitGoalAmount] = useState('1000')
+  const [initMonthlyLimit, setInitMonthlyLimit] = useState('250')
+
+  const [depositAmount, setDepositAmount] = useState('')
+  const [newUnlockDate, setNewUnlockDate] = useState(futureDateInput(2))
+  const [planGoalAmount, setPlanGoalAmount] = useState('1000')
+  const [planMonthlyLimit, setPlanMonthlyLimit] = useState('250')
+  const [nextGuardian, setNextGuardian] = useState('')
+
+  const isBusy = busyAction !== null
+  const connected = walletAddress.length > 0
+
+  const remainingSeconds = useMemo(() => {
+    if (contractInfo.timeRemaining > 0) return contractInfo.timeRemaining
+    if (!contractInfo.unlockTimestamp) return 0
+    return Math.max(0, contractInfo.unlockTimestamp - Math.floor(Date.now() / 1000))
+  }, [contractInfo.timeRemaining, contractInfo.unlockTimestamp])
+
+  const unlocked = contractInfo.initialized && remainingSeconds <= 0
+  const isParent = connected && walletAddress === contractInfo.parent
+  const isGuardian =
+    connected && contractInfo.guardian.length > 0 && walletAddress === contractInfo.guardian
+  const isBeneficiary = connected && walletAddress === contractInfo.beneficiary
+  const canOperatePause = isParent || isGuardian
+  const goalNumber = Number(contractInfo.goalAmount)
+  const totalNumber = Number(contractInfo.totalDeposited)
+  const progress = goalNumber > 0 ? Math.min(100, (totalNumber / goalNumber) * 100) : 0
+
+  const refreshContract = useCallback(
+    async (silent = false) => {
+      if (!walletAddress) return
+
+      try {
+        if (!silent) setBusyAction('refresh')
+        const [info, recentEvents] = await Promise.all([
+          loadContractInfo(walletAddress),
+          loadRecentEvents().catch(() => []),
+        ])
+        setContractInfo(info)
+        setEvents(recentEvents)
+        if (!silent) setNotice({ tone: 'success', text: 'Kontrat bilgileri guncellendi' })
+      } catch (error) {
+        setNotice({ tone: 'error', text: unknownErrorMessage(error) })
+      } finally {
+        if (!silent) setBusyAction(null)
+      }
+    },
+    [walletAddress],
+  )
 
   useEffect(() => {
-    checkConnection()
-    initializeContract()
+    let alive = true
+
+    getStoredWallet()
+      .then((storedWallet) => {
+        if (!alive) return
+        if (storedWallet) {
+          setWalletAddress(storedWallet)
+          setInitParent(storedWallet)
+          setInitGuardian(storedWallet)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (alive) setBusyAction(null)
+      })
+
+    return () => {
+      alive = false
+    }
   }, [])
 
   useEffect(() => {
-    if (connected && contract) {
-      loadContractInfo()
-    }
-  }, [connected, contract])
+    if (!walletAddress) return undefined
 
-  // Debug: connected ve actions durumunu logla
-  useEffect(() => {
-    console.log('Connected:', connected)
-    console.log('Is Initialized:', isInitialized)
-    console.log('Public Key:', publicKey)
-  }, [connected, isInitialized, publicKey])
+    refreshContract(true)
+    const timer = window.setInterval(() => {
+      refreshContract(true)
+    }, MINUTE_MS / 4)
 
-  const checkConnection = async () => {
+    return () => window.clearInterval(timer)
+  }, [refreshContract, walletAddress])
+
+  const connectWallet = async () => {
     try {
-      // Freighter API kontrolü
-      if (typeof FreighterApi.isConnected !== 'function') {
-        console.log('Freighter API not available')
-        return
-      }
+      setBusyAction('wallet')
+      setNotice(null)
+      const address = await requestWalletAccess()
+      setWalletAddress(address)
+      setInitParent(address)
+      setInitGuardian(address)
+      setNotice({ tone: 'success', text: 'Freighter cüzdani baglandi' })
+    } catch (error) {
+      setNotice({ tone: 'error', text: unknownErrorMessage(error) })
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
-      const isFreighterConnected = await FreighterApi.isConnected()
-      if (isFreighterConnected) {
-        // getPublicKey kullan
-        if (typeof FreighterApi.getPublicKey === 'function') {
-          const publicKey = await FreighterApi.getPublicKey()
-          if (publicKey) {
-            setConnected(true)
-            setPublicKey(publicKey)
-            if (!initParent) setInitParent(publicKey)
-          }
-        }
-      }
-    } catch (err) {
-      // Sessizce hata yok say - extension yüklü olmayabilir
-      console.log('Freighter not connected:', err)
+  const disconnectWallet = () => {
+    setWalletAddress('')
+    setContractInfo(emptyContractInfo)
+    setEvents([])
+    setLastTx(null)
+    setNotice({ tone: 'info', text: 'Cüzdan baglantisi kapatildi' })
+  }
+
+  const runTransaction = async (
+    action: Exclude<BusyAction, null | 'wallet' | 'refresh'>,
+    method: string,
+    args: Parameters<typeof invokeContract>[2],
+    successMessage: string,
+  ) => {
+    if (!walletAddress) {
+      setNotice({ tone: 'error', text: 'Once cüzdan baglayin' })
+      return
+    }
+
+    try {
+      setBusyAction(action)
+      setNotice(null)
+      const result = await invokeContract(walletAddress, method, args)
+      setLastTx(result)
+      setNotice({ tone: 'success', text: successMessage })
+      await refreshContract(true)
+    } catch (error) {
+      setNotice({ tone: 'error', text: unknownErrorMessage(error) })
+    } finally {
+      setBusyAction(null)
     }
   }
 
   const initializeContract = () => {
-    try {
-      const contractInstance = new Contract(CONTRACT_ID)
-      setContract(contractInstance)
-    } catch (err) {
-      setError('Kontrat başlatılamadı: ' + (err as Error).message)
-    }
+    const unlockTimestamp = dateInputToTimestamp(initUnlockDate)
+    runTransaction(
+      'initialize',
+      'initialize_with_plan',
+      [
+        scAddress(initToken),
+        scAddress(initBeneficiary),
+        scAddress(initParent),
+        scAddress(initGuardian),
+        scU64(unlockTimestamp),
+        scI128(initGoalAmount || '0'),
+        scI128(initMonthlyLimit || '0'),
+      ],
+      'Kumbara initialize islemi gonderildi',
+    )
   }
 
-  const loadContractInfo = async () => {
-    if (!contract) return
-    
-    try {
-      setError('')
-      const server = new SorobanRpc.Server(RPC_URL)
-      
-      // Önce token'ı kontrol et - eğer bu başarılı olursa kontrat initialize edilmiş
-      try {
-        const tokenOp = contract.call('get_token')
-        const tokenSim = await server.simulateTransaction(tokenOp)
-        if (tokenSim.result) {
-          setToken(tokenSim.result.toString())
-          setIsInitialized(true)
-          
-          // Diğer bilgileri de yükle
-          try {
-            const beneficiaryOp = contract.call('get_beneficiary')
-            const beneficiarySim = await server.simulateTransaction(beneficiaryOp)
-            if (beneficiarySim.result) {
-              setBeneficiary(beneficiarySim.result.toString())
-            }
-          } catch (e) {
-            console.log('Beneficiary not loaded:', e)
-          }
-          
-          try {
-            const parentOp = contract.call('get_parent')
-            const parentSim = await server.simulateTransaction(parentOp)
-            if (parentSim.result) {
-              setParent(parentSim.result.toString())
-            }
-          } catch (e) {
-            console.log('Parent not loaded:', e)
-          }
-          
-          try {
-            const unlockOp = contract.call('get_unlock_timestamp')
-            const unlockSim = await server.simulateTransaction(unlockOp)
-            if (unlockSim.result) {
-              setUnlockTimestamp(Number(unlockSim.result) || 0)
-            }
-          } catch (e) {
-            console.log('Unlock timestamp not loaded:', e)
-          }
-          
-          try {
-            const balanceOp = contract.call('balance')
-            const balanceSim = await server.simulateTransaction(balanceOp)
-            if (balanceSim.result) {
-              setBalance(balanceSim.result.toString())
-            }
-          } catch (e) {
-            console.log('Balance not loaded:', e)
-          }
-        } else {
-          setIsInitialized(false)
-        }
-      } catch (err: any) {
-        // Kontrat henüz initialize edilmemiş
-        setIsInitialized(false)
-        setToken('')
-        setBeneficiary('')
-        setParent('')
-        setUnlockTimestamp(0)
-        setBalance('0')
-      }
-    } catch (err: any) {
-      console.error('Load contract info error:', err)
-      setIsInitialized(false)
-    }
+  const deposit = () => {
+    runTransaction(
+      'deposit',
+      'deposit',
+      [scAddress(walletAddress), scI128(depositAmount)],
+      'Para yatirma islemi gonderildi',
+    )
+    setDepositAmount('')
   }
 
-  const connectWallet = async () => {
-    try {
-      setLoading(true)
-      setError('')
-      
-      // Freighter API'den direkt getPublicKey kullan
-      // getPublicKey otomatik olarak izin ister
-      const publicKey = await FreighterApi.getPublicKey()
-      
-      if (publicKey) {
-        setConnected(true)
-        setPublicKey(publicKey)
-        if (!initParent) setInitParent(publicKey)
-        console.log('Wallet connected successfully:', publicKey)
-      } else {
-        setError('Freighter cüzdanı bulunamadı veya izin verilmedi. Lütfen Freighter extension\'ını yükleyin ve sayfayı yenileyin: https://freighter.app/')
-      }
-    } catch (err: any) {
-      const errorMsg = err?.message || 'Bilinmeyen hata'
-      console.error('Connect wallet error:', err)
-      console.error('Error details:', {
-        message: errorMsg,
-        stack: err?.stack,
-        name: err?.name
-      })
-      
-      // Daha açıklayıcı hata mesajları
-      if (errorMsg.includes('User rejected') || errorMsg.includes('denied') || errorMsg.includes('rejected')) {
-        setError('Cüzdan bağlantısı reddedildi. Lütfen Freighter cüzdanınızda izin verin.')
-      } else if (errorMsg.includes('not found') || errorMsg.includes('undefined') || errorMsg.includes('is not a function')) {
-        setError('Freighter cüzdanı bulunamadı. Lütfen Freighter extension\'ını yükleyin: https://freighter.app/')
-      } else {
-        setError('Cüzdan bağlantısı başarısız: ' + errorMsg + '. Console\'u kontrol edin (F12).')
-      }
-    } finally {
-      setLoading(false)
-    }
+  const extendLock = () => {
+    runTransaction(
+      'extend',
+      'extend_lock',
+      [scU64(dateInputToTimestamp(newUnlockDate))],
+      'Kilit uzatma islemi gonderildi',
+    )
   }
 
-  const handleInitialize = async () => {
-    if (!contract || !publicKey || !initToken || !initBeneficiary || !initParent || !initUnlockTimestamp) {
-      setError('Lütfen tüm alanları doldurun')
-      return
-    }
-
-    try {
-      setLoading(true)
-      setError('')
-      
-      const server = new SorobanRpc.Server(RPC_URL)
-      const sourceAccount = await server.getAccount(publicKey)
-      
-      const tokenAddress = new Address(initToken)
-      const beneficiaryAddress = new Address(initBeneficiary)
-      const parentAddress = new Address(initParent)
-      
-      const operation = contract.call('initialize', {
-        token: tokenAddress,
-        beneficiary: beneficiaryAddress,
-        parent: parentAddress,
-        unlock_timestamp: BigInt(initUnlockTimestamp)
-      })
-      
-      const transaction = new SorobanRpc.TransactionBuilder(sourceAccount, {
-        fee: '100',
-        networkPassphrase: NETWORK,
-      })
-        .addOperation(operation)
-        .setTimeout(30)
-        .build()
-      
-      const signedTx = await FreighterApi.setAllowed({
-        transaction: transaction.toXDR(),
-        network: NETWORK,
-      })
-      
-      const txResult = await server.sendTransaction(signedTx)
-      console.log('Initialize transaction:', txResult)
-      
-      setTimeout(() => {
-        loadContractInfo()
-      }, 3000)
-      
-      alert('Kontrat başarıyla initialize edildi!')
-      setInitToken('')
-      setInitBeneficiary('')
-      setInitParent('')
-      setInitUnlockTimestamp('')
-    } catch (err) {
-      setError('Initialize hatası: ' + (err as Error).message)
-    } finally {
-      setLoading(false)
-    }
+  const withdraw = () => {
+    runTransaction(
+      'withdraw',
+      'withdraw',
+      [scAddress(walletAddress)],
+      'Para cekme islemi gonderildi',
+    )
   }
 
-  const handleDeposit = async () => {
-    if (!contract || !publicKey || !depositAmount) {
-      setError('Lütfen miktar girin')
-      return
-    }
-
-    if (!isInitialized) {
-      setError('Önce kontratı initialize etmelisiniz')
-      return
-    }
-
-    try {
-      setLoading(true)
-      setError('')
-      
-      const server = new SorobanRpc.Server(RPC_URL)
-      const sourceAccount = await server.getAccount(publicKey)
-      const fromAddress = new Address(publicKey)
-      
-      const operation = contract.call('deposit', {
-        from: fromAddress,
-        amount: BigInt(depositAmount)
-      })
-      
-      const transaction = new SorobanRpc.TransactionBuilder(sourceAccount, {
-        fee: '100',
-        networkPassphrase: NETWORK,
-      })
-        .addOperation(operation)
-        .setTimeout(30)
-        .build()
-      
-      const signedTx = await FreighterApi.setAllowed({
-        transaction: transaction.toXDR(),
-        network: NETWORK,
-      })
-      
-      const txResult = await server.sendTransaction(signedTx)
-      console.log('Deposit transaction:', txResult)
-      
-      setTimeout(() => {
-        loadContractInfo()
-      }, 2000)
-      
-      setDepositAmount('')
-      alert('Para yatırma işlemi başlatıldı!')
-    } catch (err) {
-      setError('Para yatırma hatası: ' + (err as Error).message)
-    } finally {
-      setLoading(false)
-    }
+  const updatePlan = () => {
+    runTransaction(
+      'plan',
+      'configure_plan',
+      [scI128(planGoalAmount || '0'), scI128(planMonthlyLimit || '0')],
+      'Tasarruf plani guncellendi',
+    )
   }
 
-  const handleExtendLock = async () => {
-    if (!contract || !publicKey || !newUnlockTimestamp) {
-      setError('Lütfen yeni kilit tarihi girin')
-      return
-    }
-
-    if (!isInitialized) {
-      setError('Önce kontratı initialize etmelisiniz')
-      return
-    }
-
-    try {
-      setLoading(true)
-      setError('')
-      
-      const server = new SorobanRpc.Server(RPC_URL)
-      const sourceAccount = await server.getAccount(publicKey)
-      
-      const operation = contract.call('extend_lock', {
-        new_unlock_timestamp: BigInt(newUnlockTimestamp)
-      })
-      
-      const transaction = new SorobanRpc.TransactionBuilder(sourceAccount, {
-        fee: '100',
-        networkPassphrase: NETWORK,
-      })
-        .addOperation(operation)
-        .setTimeout(30)
-        .build()
-      
-      const signedTx = await FreighterApi.setAllowed({
-        transaction: transaction.toXDR(),
-        network: NETWORK,
-      })
-      
-      const txResult = await server.sendTransaction(signedTx)
-      console.log('Extend lock transaction:', txResult)
-      
-      setTimeout(() => {
-        loadContractInfo()
-      }, 2000)
-      
-      setNewUnlockTimestamp('')
-      alert('Kilit uzatma işlemi başlatıldı!')
-    } catch (err) {
-      setError('Kilit uzatma hatası: ' + (err as Error).message)
-    } finally {
-      setLoading(false)
-    }
+  const updateGuardian = () => {
+    runTransaction(
+      'guardian',
+      'set_guardian',
+      [scAddress(nextGuardian)],
+      'Guardian adresi guncellendi',
+    )
   }
 
-  const handleWithdraw = async () => {
-    if (!contract || !publicKey) {
-      setError('Cüzdan bağlı değil')
-      return
-    }
-
-    if (!isInitialized) {
-      setError('Önce kontratı initialize etmelisiniz')
-      return
-    }
-
-    try {
-      setLoading(true)
-      setError('')
-      
-      const server = new SorobanRpc.Server(RPC_URL)
-      const sourceAccount = await server.getAccount(publicKey)
-      const toAddress = new Address(publicKey)
-      
-      const operation = contract.call('withdraw', {
-        to: toAddress
-      })
-      
-      const transaction = new SorobanRpc.TransactionBuilder(sourceAccount, {
-        fee: '100',
-        networkPassphrase: NETWORK,
-      })
-        .addOperation(operation)
-        .setTimeout(30)
-        .build()
-      
-      const signedTx = await FreighterApi.setAllowed({
-        transaction: transaction.toXDR(),
-        network: NETWORK,
-      })
-      
-      const txResult = await server.sendTransaction(signedTx)
-      console.log('Withdraw transaction:', txResult)
-      
-      setTimeout(() => {
-        loadContractInfo()
-      }, 2000)
-      
-      alert('Para çekme işlemi başlatıldı!')
-    } catch (err) {
-      setError('Para çekme hatası: ' + (err as Error).message)
-    } finally {
-      setLoading(false)
-    }
+  const setPaused = (paused: boolean) => {
+    runTransaction(
+      'pause',
+      'set_paused',
+      [scAddress(walletAddress), scBool(paused)],
+      paused ? 'Kontrat duraklatildi' : 'Kontrat devam ettirildi',
+    )
   }
 
-  const formatDate = (timestamp: number) => {
-    if (!timestamp) return 'Henüz ayarlanmamış'
-    return new Date(Number(timestamp) * 1000).toLocaleString('tr-TR')
-  }
-
-  const isUnlocked = () => {
-    if (!unlockTimestamp) return false
-    return Date.now() / 1000 >= unlockTimestamp
-  }
-
-  const calculateFutureTimestamp = (years: number) => {
-    const futureDate = new Date()
-    futureDate.setFullYear(futureDate.getFullYear() + years)
-    return Math.floor(futureDate.getTime() / 1000).toString()
-  }
+  const initFormReady =
+    isValidStellarAddress(initToken) &&
+    isValidStellarAddress(initBeneficiary) &&
+    isValidStellarAddress(initParent) &&
+    isValidStellarAddress(initGuardian) &&
+    dateInputToTimestamp(initUnlockDate).length > 0 &&
+    Number(initGoalAmount || '0') >= 0 &&
+    Number(initMonthlyLimit || '0') >= 0
 
   return (
-    <div className="app">
-      <header className="app-header">
-        <h1>🐷 Çocuk Kumbarası (PiggyBank)</h1>
-        <p>Zaman Kilitli Tasarruf Uygulaması</p>
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand-lockup">
+          <div className="brand-mark">
+            <PiggyBank size={24} aria-hidden="true" />
+          </div>
+          <div>
+            <h1>Cocuk Kumbarasi</h1>
+            <p>Stellar Soroban {STELLAR_CONFIG.networkName}</p>
+          </div>
+        </div>
+
+        <div className="wallet-actions">
+          {connected && <span className="wallet-pill">{shortenAddress(walletAddress)}</span>}
+          {connected ? (
+            <button className="icon-button secondary" onClick={disconnectWallet} type="button">
+              <Wallet size={18} aria-hidden="true" />
+              Baglantiyi Kes
+            </button>
+          ) : (
+            <button
+              className="icon-button primary"
+              disabled={busyAction === 'wallet'}
+              onClick={connectWallet}
+              type="button"
+            >
+              <Wallet size={18} aria-hidden="true" />
+              {busyAction === 'wallet' ? 'Baglaniyor' : 'Freighter Bagla'}
+            </button>
+          )}
+        </div>
       </header>
 
-      <div className="container">
-        {!connected ? (
-          <div className="connect-section">
-            <h2>Cüzdan Bağlantısı</h2>
-            <p>Uygulamayı kullanmak için Freighter cüzdanınızı bağlayın</p>
-            <button onClick={connectWallet} disabled={loading} className="btn-primary">
-              {loading ? 'Bağlanıyor...' : 'Freighter Cüzdanını Bağla'}
+      <main className="workspace">
+        {notice && (
+          <div className={`notice ${notice.tone}`} role="status">
+            {notice.tone === 'error' ? (
+              <AlertTriangle size={18} aria-hidden="true" />
+            ) : (
+              <BadgeCheck size={18} aria-hidden="true" />
+            )}
+            <span>{notice.text}</span>
+          </div>
+        )}
+
+        <section className="summary-grid" aria-label="Kontrat ozeti">
+          <article className="metric-tile">
+            <span>Kontrat</span>
+            <strong>{contractInfo.initialized ? 'Hazir' : 'Bekliyor'}</strong>
+            <small>{contractInfo.abiVersion === 'legacy' ? 'Legacy ABI' : 'Extended ABI'}</small>
+          </article>
+          <article className="metric-tile">
+            <span>Bakiye</span>
+            <strong>{contractInfo.balance}</strong>
+            <small>{contractInfo.tokenSymbol}</small>
+          </article>
+          <article className="metric-tile">
+            <span>Hedef</span>
+            <strong>{contractInfo.goalReached ? 'Tamam' : `${Math.round(progress)}%`}</strong>
+            <small>{contractInfo.totalDeposited} / {contractInfo.goalAmount}</small>
+          </article>
+          <article className="metric-tile">
+            <span>Kilit</span>
+            <strong>{unlocked ? 'Acik' : 'Kilitli'}</strong>
+            <small>{formatRemainingSeconds(remainingSeconds)}</small>
+          </article>
+        </section>
+
+        <section className="contract-panel">
+          <div className="panel-heading">
+            <div>
+              <h2>Kontrat Durumu</h2>
+              <p>{shortenAddress(STELLAR_CONFIG.contractId, 8)}</p>
+            </div>
+            <button
+              className="icon-button secondary"
+              disabled={!connected || isBusy}
+              onClick={() => refreshContract()}
+              type="button"
+            >
+              <RefreshCw size={18} aria-hidden="true" />
+              Yenile
             </button>
           </div>
-        ) : (
-          <>
-            <div className="wallet-info">
-              <h3>Bağlı Cüzdan</h3>
-              <p className="address">{publicKey}</p>
-              <button onClick={() => setConnected(false)} className="btn-secondary">
-                Bağlantıyı Kes
-              </button>
+
+          <div className="detail-grid">
+            <div>
+              <span>Token</span>
+              <strong>{shortenAddress(contractInfo.token, 8)}</strong>
+            </div>
+            <div>
+              <span>Parent</span>
+              <strong>{shortenAddress(contractInfo.parent, 8)}</strong>
+            </div>
+            <div>
+              <span>Beneficiary</span>
+              <strong>{shortenAddress(contractInfo.beneficiary, 8)}</strong>
+            </div>
+            <div>
+              <span>Guardian</span>
+              <strong>{shortenAddress(contractInfo.guardian, 8)}</strong>
+            </div>
+            <div>
+              <span>Acil Durum</span>
+              <strong>{contractInfo.paused ? 'Duraklatildi' : 'Aktif'}</strong>
+            </div>
+            <div>
+              <span>Kilit Tarihi</span>
+              <strong>{formatDateTime(contractInfo.unlockTimestamp)}</strong>
+            </div>
+          </div>
+        </section>
+
+        {!connected && (
+          <section className="connect-panel">
+            <Wallet size={32} aria-hidden="true" />
+            <h2>Freighter cüzdani gerekli</h2>
+            <button
+              className="icon-button primary"
+              disabled={busyAction === 'wallet'}
+              onClick={connectWallet}
+              type="button"
+            >
+              <Wallet size={18} aria-hidden="true" />
+              Freighter Bagla
+            </button>
+          </section>
+        )}
+
+        {connected && !contractInfo.initialized && (
+          <section className="form-panel wide">
+            <div className="panel-heading compact">
+              <div>
+                <h2>Initialize</h2>
+                <p>Planli kumbara kurulumu</p>
+              </div>
+              <Lock size={22} aria-hidden="true" />
             </div>
 
-            {error && (
-              <div className="error-message">
-                {error}
-              </div>
-            )}
-
-            {!isInitialized && (
-              <div className="initialize-section">
-                <h2>🚀 Kontratı Initialize Et</h2>
-                <p className="info-text">Kontratı kullanmaya başlamak için önce initialize etmelisiniz. Initialize edildikten sonra aşağıdaki işlemleri kullanabilirsiniz.</p>
-                
-                <div className="form-group">
-                  <label>Token Kontrat Adresi:</label>
-                  <input
-                    type="text"
-                    placeholder="Token kontrat ID'si (örn: CAPD...)"
-                    value={initToken}
-                    onChange={(e) => setInitToken(e.target.value)}
-                    className="input"
-                  />
-                  <small>Testnet'te deploy edilmiş bir token kontrat ID'si girin</small>
-                </div>
-
-                <div className="form-group">
-                  <label>Beneficiary (Çocuk) Adresi:</label>
-                  <input
-                    type="text"
-                    placeholder="Beneficiary adresi"
-                    value={initBeneficiary}
-                    onChange={(e) => setInitBeneficiary(e.target.value)}
-                    className="input"
-                  />
-                </div>
-
-                <div className="form-group">
-                  <label>Parent (Ebeveyn) Adresi:</label>
-                  <input
-                    type="text"
-                    placeholder="Parent adresi"
-                    value={initParent}
-                    onChange={(e) => setInitParent(e.target.value)}
-                    className="input"
-                  />
-                  <small>Varsayılan: Bağlı cüzdan adresiniz</small>
-                </div>
-
-                <div className="form-group">
-                  <label>Kilit Açılma Timestamp:</label>
-                  <input
-                    type="number"
-                    placeholder="Unix timestamp (örn: 1735689600)"
-                    value={initUnlockTimestamp}
-                    onChange={(e) => setInitUnlockTimestamp(e.target.value)}
-                    className="input"
-                  />
-                  <div className="timestamp-helpers">
-                    <button 
-                      type="button"
-                      onClick={() => setInitUnlockTimestamp(calculateFutureTimestamp(1))}
-                      className="btn-timestamp"
-                    >
-                      1 Yıl Sonra
-                    </button>
-                    <button 
-                      type="button"
-                      onClick={() => setInitUnlockTimestamp(calculateFutureTimestamp(5))}
-                      className="btn-timestamp"
-                    >
-                      5 Yıl Sonra
-                    </button>
-                    <button 
-                      type="button"
-                      onClick={() => setInitUnlockTimestamp(calculateFutureTimestamp(10))}
-                      className="btn-timestamp"
-                    >
-                      10 Yıl Sonra
-                    </button>
-                  </div>
-                  <small>Unix timestamp (saniye cinsinden). Örnek: 1 yıl sonra için butona tıklayın.</small>
-                </div>
-
-                <button 
-                  onClick={handleInitialize} 
-                  disabled={loading || !initToken || !initBeneficiary || !initParent || !initUnlockTimestamp}
-                  className="btn-primary btn-large"
-                >
-                  {loading ? 'İşleniyor...' : 'Kontratı Initialize Et'}
-                </button>
-              </div>
-            )}
-
-            {isInitialized && (
-              <div className="contract-info">
-                  <h2>Kontrat Bilgileri</h2>
-                  <div className="info-grid">
-                    <div className="info-item">
-                      <label>Token Adresi:</label>
-                      <span>{token || 'Henüz ayarlanmamış'}</span>
-                    </div>
-                    <div className="info-item">
-                      <label>Beneficiary (Çocuk):</label>
-                      <span>{beneficiary || 'Henüz ayarlanmamış'}</span>
-                    </div>
-                    <div className="info-item">
-                      <label>Parent (Ebeveyn):</label>
-                      <span>{parent || 'Henüz ayarlanmamış'}</span>
-                    </div>
-                    <div className="info-item">
-                      <label>Kilit Açılma Tarihi:</label>
-                      <span>{formatDate(unlockTimestamp)}</span>
-                    </div>
-                    <div className="info-item">
-                      <label>Mevcut Bakiye:</label>
-                      <span className="balance">{balance} token</span>
-                    </div>
-                    <div className="info-item">
-                      <label>Durum:</label>
-                      <span className={isUnlocked() ? 'status-unlocked' : 'status-locked'}>
-                        {isUnlocked() ? '🔓 Kilit Açıldı' : '🔒 Kilitli'}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-            )}
-
-            {/* İşlemler her zaman görünür - cüzdan bağlıyken */}
-            {connected && (
-              <div className="actions-section" style={{ display: 'block', marginTop: '2rem' }}>
-                <h2 style={{ marginBottom: '1.5rem', color: '#333', fontSize: '1.8rem' }}>💼 İşlemler</h2>
-                <div className="actions" style={{ display: 'grid', visibility: 'visible' }}>
-                <div className="action-card">
-                  <h3>💰 Para Yatır</h3>
-                  <p>Kumbara içine para yatırın</p>
-                {!isInitialized && (
-                  <div className="warning-box">
-                    ⚠️ Önce kontratı initialize etmelisiniz
-                  </div>
-                )}
+            <div className="form-grid">
+              <label>
+                Token Contract
+                <input value={initToken} onChange={(event) => setInitToken(event.target.value)} />
+              </label>
+              <label>
+                Beneficiary
                 <input
-                  type="number"
-                  placeholder="Miktar"
-                  value={depositAmount}
-                  onChange={(e) => setDepositAmount(e.target.value)}
-                  className="input"
-                  disabled={!isInitialized}
+                  value={initBeneficiary}
+                  onChange={(event) => setInitBeneficiary(event.target.value)}
                 />
-                <button 
-                  onClick={handleDeposit} 
-                  disabled={loading || !depositAmount || !isInitialized} 
-                  className="btn-primary"
-                >
-                  {loading ? 'İşleniyor...' : 'Para Yatır'}
-                </button>
-              </div>
-
-              <div className="action-card">
-                <h3>⏰ Kilit Uzat</h3>
-                <p>Kilit süresini uzatın (sadece ebeveyn)</p>
-                {!isInitialized && (
-                  <div className="warning-box">
-                    ⚠️ Önce kontratı initialize etmelisiniz
-                  </div>
-                )}
-                {isInitialized && publicKey !== parent && (
-                  <div className="warning-box">
-                    ⚠️ Sadece parent (ebeveyn) bu işlemi yapabilir
-                  </div>
-                )}
+              </label>
+              <label>
+                Parent
+                <input value={initParent} onChange={(event) => setInitParent(event.target.value)} />
+              </label>
+              <label>
+                Guardian
                 <input
-                  type="number"
-                  placeholder="Yeni Unix Timestamp"
-                  value={newUnlockTimestamp}
-                  onChange={(e) => setNewUnlockTimestamp(e.target.value)}
-                  className="input"
-                  disabled={!isInitialized || publicKey !== parent}
+                  value={initGuardian}
+                  onChange={(event) => setInitGuardian(event.target.value)}
                 />
-                <button 
-                  onClick={handleExtendLock} 
-                  disabled={loading || !newUnlockTimestamp || !isInitialized || publicKey !== parent} 
-                  className="btn-primary"
-                >
-                  {loading ? 'İşleniyor...' : 'Kilit Uzat'}
-                </button>
-              </div>
+              </label>
+              <label>
+                Unlock Date
+                <input
+                  type="date"
+                  value={initUnlockDate}
+                  onChange={(event) => setInitUnlockDate(event.target.value)}
+                />
+              </label>
+              <label>
+                Goal Amount
+                <input
+                  min="0"
+                  type="number"
+                  value={initGoalAmount}
+                  onChange={(event) => setInitGoalAmount(event.target.value)}
+                />
+              </label>
+              <label>
+                Monthly Limit
+                <input
+                  min="0"
+                  type="number"
+                  value={initMonthlyLimit}
+                  onChange={(event) => setInitMonthlyLimit(event.target.value)}
+                />
+              </label>
+            </div>
 
-              <div className="action-card">
-                <h3>💸 Para Çek</h3>
-                <p>Kilit açıldıktan sonra parayı çekin (sadece beneficiary)</p>
-                {!isInitialized && (
-                  <div className="warning-box">
-                    ⚠️ Önce kontratı initialize etmelisiniz
-                  </div>
-                )}
-                {isInitialized && publicKey !== beneficiary && (
-                  <div className="warning-box">
-                    ⚠️ Sadece beneficiary (çocuk) bu işlemi yapabilir
-                  </div>
-                )}
-                {isInitialized && publicKey === beneficiary && !isUnlocked() && (
-                  <div className="warning-box">
-                    ⚠️ Kilit henüz açılmadı. Kilit tarihi: {formatDate(unlockTimestamp)}
-                  </div>
-                )}
-                <button 
-                  onClick={handleWithdraw} 
-                  disabled={loading || !isInitialized || publicKey !== beneficiary || !isUnlocked()} 
-                  className="btn-success"
-                >
-                  {loading ? 'İşleniyor...' : 'Para Çek'}
-                </button>
-              </div>
-              </div>
-      </div>
-            )}
-
-            {isInitialized && (
-              <div className="refresh-section">
-                <button onClick={loadContractInfo} className="btn-secondary">
-                  🔄 Bilgileri Yenile
-        </button>
-              </div>
-            )}
-          </>
+            <button
+              className="icon-button primary full-width"
+              disabled={!initFormReady || isBusy}
+              onClick={initializeContract}
+              type="button"
+            >
+              <ShieldCheck size={18} aria-hidden="true" />
+              Initialize
+            </button>
+          </section>
         )}
-      </div>
 
-      <footer className="app-footer">
-        <p>Stellar Soroban Testnet • Kontrat ID: {CONTRACT_ID.substring(0, 20)}...</p>
-      </footer>
+        {connected && contractInfo.initialized && (
+          <section className="operations-grid">
+            <article className="form-panel">
+              <div className="panel-heading compact">
+                <h2>Deposit</h2>
+                <Send size={20} aria-hidden="true" />
+              </div>
+              <label>
+                Amount
+                <input
+                  min="1"
+                  type="number"
+                  value={depositAmount}
+                  onChange={(event) => setDepositAmount(event.target.value)}
+                />
+              </label>
+              <button
+                className="icon-button primary full-width"
+                disabled={!isPositiveAmount(depositAmount) || contractInfo.paused || isBusy}
+                onClick={deposit}
+                type="button"
+              >
+                <Send size={18} aria-hidden="true" />
+                Deposit
+              </button>
+            </article>
+
+            <article className="form-panel">
+              <div className="panel-heading compact">
+                <h2>Withdraw</h2>
+                {unlocked ? <Unlock size={20} aria-hidden="true" /> : <Lock size={20} aria-hidden="true" />}
+              </div>
+              <p className="role-line">
+                {isBeneficiary ? 'Beneficiary cüzdani bagli' : 'Beneficiary yetkisi bekleniyor'}
+              </p>
+              <button
+                className="icon-button success full-width"
+                disabled={!isBeneficiary || !unlocked || isBusy}
+                onClick={withdraw}
+                type="button"
+              >
+                <Unlock size={18} aria-hidden="true" />
+                Withdraw
+              </button>
+            </article>
+
+            <article className="form-panel">
+              <div className="panel-heading compact">
+                <h2>Extend Lock</h2>
+                <Clock size={20} aria-hidden="true" />
+              </div>
+              <label>
+                New Unlock Date
+                <input
+                  type="date"
+                  value={newUnlockDate}
+                  onChange={(event) => setNewUnlockDate(event.target.value)}
+                />
+              </label>
+              <button
+                className="icon-button secondary full-width"
+                disabled={!isParent || !dateInputToTimestamp(newUnlockDate) || isBusy}
+                onClick={extendLock}
+                type="button"
+              >
+                <Clock size={18} aria-hidden="true" />
+                Extend
+              </button>
+            </article>
+
+            <article className="form-panel">
+              <div className="panel-heading compact">
+                <h2>Savings Plan</h2>
+                <Settings size={20} aria-hidden="true" />
+              </div>
+              <label>
+                Goal Amount
+                <input
+                  min="0"
+                  type="number"
+                  value={planGoalAmount}
+                  onChange={(event) => setPlanGoalAmount(event.target.value)}
+                />
+              </label>
+              <label>
+                Monthly Limit
+                <input
+                  min="0"
+                  type="number"
+                  value={planMonthlyLimit}
+                  onChange={(event) => setPlanMonthlyLimit(event.target.value)}
+                />
+              </label>
+              <button
+                className="icon-button secondary full-width"
+                disabled={!isParent || isBusy}
+                onClick={updatePlan}
+                type="button"
+              >
+                <Settings size={18} aria-hidden="true" />
+                Update Plan
+              </button>
+            </article>
+
+            <article className="form-panel">
+              <div className="panel-heading compact">
+                <h2>Guardian</h2>
+                <ShieldCheck size={20} aria-hidden="true" />
+              </div>
+              <label>
+                New Guardian
+                <input
+                  value={nextGuardian}
+                  onChange={(event) => setNextGuardian(event.target.value)}
+                />
+              </label>
+              <button
+                className="icon-button secondary full-width"
+                disabled={!isParent || !isValidStellarAddress(nextGuardian) || isBusy}
+                onClick={updateGuardian}
+                type="button"
+              >
+                <ShieldCheck size={18} aria-hidden="true" />
+                Set Guardian
+              </button>
+            </article>
+
+            <article className="form-panel">
+              <div className="panel-heading compact">
+                <h2>Pause Control</h2>
+                <Activity size={20} aria-hidden="true" />
+              </div>
+              <p className="role-line">
+                {canOperatePause ? 'Operator cüzdani bagli' : 'Parent veya guardian bekleniyor'}
+              </p>
+              <div className="split-actions">
+                <button
+                  className="icon-button danger"
+                  disabled={!canOperatePause || contractInfo.paused || isBusy}
+                  onClick={() => setPaused(true)}
+                  type="button"
+                >
+                  <Pause size={18} aria-hidden="true" />
+                  Pause
+                </button>
+                <button
+                  className="icon-button success"
+                  disabled={!canOperatePause || !contractInfo.paused || isBusy}
+                  onClick={() => setPaused(false)}
+                  type="button"
+                >
+                  <Play size={18} aria-hidden="true" />
+                  Resume
+                </button>
+              </div>
+            </article>
+          </section>
+        )}
+
+        <section className="activity-panel">
+          <div className="panel-heading">
+            <div>
+              <h2>Event Stream</h2>
+              <p>{contractInfo.updatedAt ? new Date(contractInfo.updatedAt).toLocaleTimeString('tr-TR') : '-'}</p>
+            </div>
+            <Activity size={22} aria-hidden="true" />
+          </div>
+
+          {events.length > 0 ? (
+            <div className="event-list">
+              {events.map((event) => (
+                <article className="event-row" key={event.id}>
+                  <div>
+                    <strong>{event.topics.join(' / ') || 'contract'}</strong>
+                    <span>{event.value}</span>
+                  </div>
+                  <a href={txExplorerUrl(event.txHash)} rel="noreferrer" target="_blank">
+                    <ExternalLink size={16} aria-hidden="true" />
+                    {event.ledger}
+                  </a>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <p className="empty-state">Event kaydi bekleniyor</p>
+          )}
+        </section>
+
+        {lastTx && (
+          <aside className="tx-toast">
+            <div>
+              <span>Son islem</span>
+              <strong>{lastTx.status}</strong>
+            </div>
+            <a href={txExplorerUrl(lastTx.hash)} rel="noreferrer" target="_blank">
+              <ExternalLink size={16} aria-hidden="true" />
+              {shortenAddress(lastTx.hash, 10)}
+            </a>
+          </aside>
+        )}
+      </main>
     </div>
   )
 }
