@@ -1,6 +1,8 @@
- target/
- .DS_Store
- **/*.wasm
-
-
-
+target/
+**/target/
+**/*.wasm
+**/test_snapshots/
+node_modules/
+dist/
+.DS_Store
+*.log

@@ -1,7 +1,0 @@
-C:\Users\elifv\Desktop\Stellar-Bootcamp-Piggy-Bank\child_piggybank\target\debug\deps\libhex-5881c3c5bef727dc.rmeta: C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\lib.rs C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\error.rs C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\serde.rs
-
-C:\Users\elifv\Desktop\Stellar-Bootcamp-Piggy-Bank\child_piggybank\target\debug\deps\hex-5881c3c5bef727dc.d: C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\lib.rs C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\error.rs C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\serde.rs
-
-C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\lib.rs:
-C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\error.rs:
-C:\Users\elifv\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\hex-0.4.3\src\serde.rs:

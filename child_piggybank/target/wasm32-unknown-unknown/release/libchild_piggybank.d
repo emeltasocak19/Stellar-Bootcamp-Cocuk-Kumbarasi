@@ -1,1 +1,0 @@
-C:\Users\elifv\Desktop\Stellar-Bootcamp-Cocuk-Kumbarasi\child_piggybank\target\wasm32-unknown-unknown\release\libchild_piggybank.rlib: C:\Users\elifv\Desktop\Stellar-Bootcamp-Cocuk-Kumbarasi\child_piggybank\src\lib.rs
