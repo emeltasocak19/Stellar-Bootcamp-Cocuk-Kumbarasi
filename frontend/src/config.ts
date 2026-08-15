@@ -3,7 +3,7 @@ import { Networks } from '@stellar/stellar-sdk'
 export const STELLAR_CONFIG = {
   contractId:
     import.meta.env.VITE_CONTRACT_ID ??
-    'CAPDHEROSC7NWRUAQIFB3TYJQIXBMZQAMXPC5YESWCXSF7RYJUIB7U2X',
+    'CAM6ZMYRADBDNBCMITB5NP2JSE6ZPKPEBIXD73ARVMZLXQZW66DNPKPA',
   networkPassphrase: Networks.TESTNET,
   networkName: 'testnet',
   rpcUrl: import.meta.env.VITE_RPC_URL ?? 'https://soroban-testnet.stellar.org',
